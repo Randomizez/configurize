@@ -2,11 +2,22 @@ from __future__ import annotations
 
 import ast
 import inspect
+import types
 import weakref
 from contextlib import contextmanager
+from contextvars import ContextVar
 from functools import partial
-from types import UnionType
-from typing import Any, Callable, Optional, TypedDict, Union, get_args, get_origin
+from typing import (
+    Any,
+    Callable,
+    Dict,
+    List,
+    Optional,
+    TypedDict,
+    Union,
+    get_args,
+    get_origin,
+)
 
 from loguru import logger
 
@@ -15,7 +26,32 @@ from .data_class import DataClass
 from .reference import CfgReferenceError, Ref
 from .utils import filter_traceback_frames, get_func_brief, writable_property
 
-_REPR_FLAG = False  # when enabled, all getattr fail will be skip
+_rendering = ContextVar("configurize_rendering", default=False)
+_recordings = ContextVar("configurize_recordings", default=())
+
+
+class _Recording:
+    """One lifetime shared by the owner and any inherited task contexts."""
+
+    def __init__(self, root):
+        self.root = root
+        self.changes = {}
+
+    def record(self, node, name, value):
+        if self.root is None:
+            return
+        path = [name]
+        while node is not self.root:
+            parent = node.father()
+            if parent is None:
+                return
+            path.append(node._sub_cfg_name)
+            node = parent
+        self.changes[".".join(reversed(path))] = value
+
+    def close(self):
+        # Resetting a ContextVar alone leaves copies alive in spawned tasks.
+        self.root = self.changes = None
 
 
 def _is_optional(annotation) -> bool:
@@ -23,7 +59,7 @@ def _is_optional(annotation) -> bool:
     origin = get_origin(annotation)
     if origin is None:
         return False
-    if origin is Union or origin is UnionType:
+    if origin is Union or origin is getattr(types, "UnionType", None):
         args = get_args(annotation)
         return type(None) in args
     return False
@@ -76,8 +112,10 @@ class Config(DataClass):
     _is_tree_node = True
     """add this node to tree search"""
 
-    _modify_stack = []
-    """store modification in stack, enable push & pop"""
+    _serialize_value = staticmethod(recur_to_allowed_types)
+    _warn_on_kwargs = True
+    _history_deref = False
+    _record_attempts = False
 
     _allow_set_new_attr = False
     """if set True, `cfg.aaa = 1` is allowed even if 'aaa' does not exists. None for allowed now."""
@@ -97,7 +135,7 @@ class Config(DataClass):
         "assert_critical_attrs_expected",
     ]
 
-    critical_keys: Optional[list[str]]
+    critical_keys: Optional[List[str]]
     """if set, mark some attributes as 'critical', critical attrs can be compared with other config for 
     consistency check(`self.assert_critical_attrs_expected(expected_cfg)`).
     e.g. ["key1", "key2?"] means:
@@ -105,7 +143,7 @@ class Config(DataClass):
     - key2 must same as in expected_cfg[key2] if it exists in expected_cfg.
     """
 
-    task_specs: Optional[dict[str, TaskSpec]]
+    task_specs: Optional[Dict[str, TaskSpec]]
     """If set, this module requires somes individual entrypoints.
     """
 
@@ -117,6 +155,7 @@ class Config(DataClass):
         return self.to_dict()
 
     def __setstate__(self, state):
+        self._modify_stack = []
         self._merge_args(state)
 
     def father(self) -> "Config":
@@ -135,6 +174,9 @@ class Config(DataClass):
             root = root.father()
         return root
 
+    def _critical_items(self):
+        return self.items()
+
     def assert_critical_attrs_expected(
         self, expected_cfg: "dict | Config", cum_errs: list = None
     ):
@@ -150,10 +192,12 @@ class Config(DataClass):
         """
         errs = []  # hold error and raise together
         # recursive check sub nodes
-        for k, v in self.items():
+        for k, v in self._critical_items():
             if isinstance(v, Config):
                 try:
-                    expected_sub_cfg = expected_cfg.get(k, None) or Config()
+                    expected_sub_cfg = expected_cfg.get(k, None)
+                    if expected_sub_cfg is None:
+                        expected_sub_cfg = Config()
                     v.assert_critical_attrs_expected(expected_sub_cfg, errs)
                 except Exception as e:
                     errs.append(e)
@@ -188,7 +232,9 @@ class Config(DataClass):
 
                 text = []
                 for e in errs:
-                    tb = "\n".join(traceback.format_exception(e)[-10:])
+                    tb = "\n".join(
+                        traceback.format_exception(type(e), e, e.__traceback__)[-10:]
+                    )
                     text.append(f">>> {tb}\n")
                 text = "\n".join(text)
                 raise Exception(f"{text}\nAttributes Check Fail!")
@@ -206,7 +252,7 @@ class Config(DataClass):
                         cur = cur.father()
                     else:  # goto sub
                         if type(cur) is type:
-                            cur = super(Config, cur).__getattribute__(cur, action)
+                            cur = value._class_attribute(cur, action)
                         else:
                             cur = super(Config, cur).__getattribute__(action)
                         if isinstance(cur, Ref):
@@ -220,26 +266,8 @@ class Config(DataClass):
                     value = cur
                 else:
                     value.cur_value = cur
-            except (AttributeError, CfgReferenceError) as e:
-                if value.default is CfgReferenceError:
-                    if deref:
-                        raise value.default(
-                            f"Unable to find reference of <{self._class_name}.{name} = Ref('{value.ref_str}')>"
-                            + (
-                                "\n\nReference Error took place when you try to access a Ref() but we can't find "
-                                "the target in config tree. There might be 2 potential reason: \n"
-                                "1. Typo in your ref string or wrong path.\n"
-                                "2. The Ref() is accessed when the tree is not fully built. NOTE that "
-                                "you should not access a Ref() during building (e.g. in __init__())!"
-                            ),
-                            e.with_traceback(
-                                filter_traceback_frames("configurize", e.__traceback__)
-                            ),
-                        ) from None
-                    else:
-                        return value
-                else:
-                    return value.default
+            except value._lookup_errors as e:
+                return value._missing(self, name, deref, e)
 
         return value
 
@@ -267,6 +295,11 @@ class Config(DataClass):
         if name.startswith("_"):
             return super().__setattr__(name, value)
 
+        recordings = _recordings.get()
+        if recordings and self._record_attempts:
+            for recording in recordings:
+                recording.record(self, name, value)
+
         if self._allow_set_new_attr is False:
             if name not in self._defined_attributes:
                 raise KeyError(
@@ -287,14 +320,17 @@ class Config(DataClass):
             caller_info = "\n".join(caller_info)
             defined = name in self._defined_attributes or self._allow_set_new_attr
             self._set_attribute_traces[name].append((value, caller_info, defined))
-        return super().__setattr__(name, value)
+        super().__setattr__(name, value)
+        if recordings and not self._record_attempts:
+            for recording in recordings:
+                recording.record(self, name, value)
 
     def _all_set_history(self) -> dict[str, list[tuple[Any, str, bool]]]:
         history = {}
         if self._set_attribute_traces:
             for k, trace in self._set_attribute_traces.items():
                 history[f"{self._get_node_name()}.{k}"] = trace
-        for k, v in self.items(deref=False):
+        for k, v in self.items(deref=self._history_deref):
             if isinstance(v, Config):
                 history.update(v._all_set_history())
         return history
@@ -304,7 +340,8 @@ class Config(DataClass):
         1. set kwargs on self. (deprecated, set in __init__.)
         2. build all my sub-configs.
         """
-        if kwargs:
+        self._modify_stack = []
+        if kwargs and self._warn_on_kwargs:
             logger.warning(
                 "Setting config use Config(a=a) is not recommanded! These values might "
                 "be override by __init__() and do not actually take effect."
@@ -399,7 +436,7 @@ class Config(DataClass):
             if not name.startswith("_"):
                 return self._get(name)
         except Exception as e:
-            if _REPR_FLAG:
+            if _rendering.get():
                 return Repr("❌ " + e.__repr__())
             else:
                 e.__traceback__ = filter_traceback_frames(
@@ -409,10 +446,14 @@ class Config(DataClass):
         return super().__getattribute__(name)
 
     def __repr__(self):
-        from pprint import pformat
+        token = _rendering.set(True)
+        try:
+            return self._format_config()
+        finally:
+            _rendering.reset(token)
 
-        global _REPR_FLAG
-        _REPR_FLAG = True
+    def _format_config(self):
+        from pprint import pformat
 
         text = [f"{self._class_name}("]
 
@@ -425,7 +466,6 @@ class Config(DataClass):
         text.append(")")
         if self.root() is self and self.__class__.__name__ == "Exp":
             text.append(f"🗺️ TL;DR 🗺️\n{self._brief()}")
-        _REPR_FLAG = False
         return "\n".join(text)
 
     def _brief(self) -> str:
@@ -490,7 +530,22 @@ class Config(DataClass):
                     applied_diff.extend(self._update_value(k, v))
         return applied_diff
 
-    def diff(self, other: "Config|dict", prefix=""):
+    @contextmanager
+    def _record_changes(self):
+        active = tuple(r for r in _recordings.get() if r.root is not None)
+        assert all(r.root is not self for r in active), "Already recording!"
+        recording = _Recording(self)
+        token = _recordings.set((*active, recording))
+        try:
+            yield recording.changes
+        finally:
+            recording.close()
+            _recordings.reset(token)
+
+    def diff(self, other: "Config|dict" = None, prefix=""):
+        """Compare two configs, or record assignments relative to this subtree."""
+        if other is None:
+            return self._record_changes()
         diff_self = {}
         sk, ok = list(self.keys()), list(other.keys())
 
@@ -515,7 +570,7 @@ class Config(DataClass):
                 if isinstance(other, dict) and ov == "<N/A>":
                     continue
                 diff_self[f"{prefix}{k}"] = (v, ov)
-        return build_configdiff_from_flatten(diff_self)
+        return build_configdiff_from_flatten(diff_self, self._diff_type)
 
     def flatten_config(self, prefix=None) -> dict[str, Any]:
         flatten = {}
@@ -566,9 +621,9 @@ class Config(DataClass):
                     if isinstance(v, Ref):
                         out[k] = str(v)  # allow PendingRef when dump
                     else:
-                        out[k] = recur_to_allowed_types(v)
+                        out[k] = self._serialize_value(v)
                 else:
-                    out[k] = recur_to_allowed_types(v, extra_allowed=(Ref, Config))
+                    out[k] = self._serialize_value(v, extra_allowed=(Ref, Config))
         return out
 
     def _push(self, **kwargs):
@@ -594,13 +649,19 @@ class Config(DataClass):
     def modify(self, **kwargs):
         trace_state = self._tracing_set_attribute
         self._tracing_set_attribute = False
-        self._push(**kwargs)
-        yield self
-        self._pop()
-        self._tracing_set_attribute = trace_state
+        try:
+            self._push(**kwargs)
+            try:
+                yield self
+            finally:
+                self._pop()
+        finally:
+            self._tracing_set_attribute = trace_state
 
 
 class ConfigDiff(Config):
+    _value_type = Config
+
     def __repr__(self):
         from pprint import pformat
 
@@ -624,7 +685,7 @@ class ConfigDiff(Config):
         return "\n".join(text)
 
     def _A(self):
-        root = Config()
+        root = self._value_type()
         root._allow_set_new_attr = True
         root._class_name = "ValueDiff"
         for k, v in self.to_dict(rep=True).items():
@@ -635,7 +696,7 @@ class ConfigDiff(Config):
         return root
 
     def _B(self):
-        root = Config()
+        root = self._value_type()
         root._allow_set_new_attr = True
         root._class_name = "ValueDiff"
         for k, v in self.to_dict(rep=True).items():
@@ -646,15 +707,22 @@ class ConfigDiff(Config):
         return root
 
 
-def build_configdiff_from_flatten(data: dict[str, object]):
-    root = ConfigDiff()
-    root._allow_set_new_attr = True
+Config._diff_type = ConfigDiff
+
+
+def build_configdiff_from_flatten(data: dict[str, object], diff_type=ConfigDiff):
+    def new_node():
+        node = diff_type()
+        node._allow_set_new_attr = True
+        return node
+
+    root = new_node()
     for k, v in data.items():
         _root = root
         keys = k.split(".")
         for key in keys[:-1]:
             if not hasattr(_root, key):
-                setattr(_root, key, ConfigDiff())
+                setattr(_root, key, new_node())
             _root = _root.get(key)
         setattr(_root, keys[-1], v)
     return root

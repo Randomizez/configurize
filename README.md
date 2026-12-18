@@ -91,6 +91,18 @@ diff = exp1.diff(exp2)
 print(diff)  # Shows differences with colors
 ```
 
+To record assignments for replay, use `diff()` without an argument:
+
+```python
+with exp1.model.diff() as changes:
+    exp1.model.out_channels = 256
+exp2.model.merge(changes, exists_only=True)
+```
+
+Paths are relative to the selected node. Only attribute assignments are recorded;
+replace containers instead of mutating them in place. Leaving the scope stops
+recording, but does not undo assignments. Use `modify()` for temporary overrides.
+
 ## CLI Tool
 
 After installation, use `cfshow` to inspect and compare config files:

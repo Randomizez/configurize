@@ -23,7 +23,7 @@ mock_imports —— Python 模块导入自动 mock 工具
         print(torch, nn, not_exist_lib)
 """
 
-# mock_manager.py
+from __future__ import annotations
 
 import fnmatch
 import importlib.util

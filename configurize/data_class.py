@@ -1,8 +1,8 @@
 from __future__ import annotations
 
+import inspect
 from functools import cached_property
-
-from typing_extensions import get_annotations
+from typing import get_type_hints
 
 
 class DataClass:
@@ -32,7 +32,13 @@ class DataClass:
     @classmethod
     def _get_class_annotations(cls):
         attributes = {}
-        attributes.update(get_annotations(cls, eval_str=True))
+        if hasattr(inspect, "get_annotations"):
+            attributes.update(inspect.get_annotations(cls, eval_str=True))
+        else:
+            hints = get_type_hints(cls)
+            attributes.update(
+                {k: hints[k] for k in vars(cls).get("__annotations__", {})}
+            )
         for base_cls in cls.__bases__:
             if issubclass(base_cls, DataClass):
                 for k, v in base_cls._get_class_annotations().items():
@@ -62,14 +68,15 @@ class DataClass:
     def __init__(self, **kwargs) -> None:
         self._merge_args(kwargs)
 
-    def __repr__(self):
-        def repr(x):
-            return str(x)
+    _format_value = staticmethod(str)
 
+    def __repr__(self):
         return (
             self.__class__.__qualname__
             + "("
-            + ", ".join(f"{k}={repr(v)}" for k, v in self.__dict__.items())
+            + ", ".join(
+                f"{k}={self._format_value(v)}" for k, v in self.__dict__.items()
+            )
             + ")"
         )
 

@@ -149,7 +149,7 @@ def sanity_check(exp: Config) -> str:
     try:
         exp.sanity_check()
     except Exception as e:
-        tb = traceback.format_exception(e)[-2:]
+        tb = traceback.format_exception(type(e), e, e.__traceback__)[-2:]
         return "\n".join(tb)
     return None
 

@@ -16,7 +16,8 @@ class CfgReferenceError(Exception):
                     _self = frame.f_locals["self"]
                     error_hint = f"\n\nHint: Find you access this in {_self._class_name}.__init__() during build!"
         if self.raw_exec:
-            raw_tb = traceback.format_exception(self.raw_exec)
+            exc = self.raw_exec
+            raw_tb = traceback.format_exception(type(exc), exc, exc.__traceback__)
             raw_tb = "\n".join(raw_tb)
             error_hint += f"\n\nException during de-ref:\n\n{raw_tb}"
         return self.err_str + error_hint
@@ -43,6 +44,33 @@ class Ref:
         "the_arg": "arg from father"
     }
     """
+
+    _lookup_errors = (AttributeError, CfgReferenceError)
+
+    @staticmethod
+    def _class_attribute(cls, name):
+        from .config import Config
+
+        return super(Config, cls).__getattribute__(cls, name)
+
+    def _missing(self, owner, name, deref, error):
+        from .utils import filter_traceback_frames
+
+        if self.default is not CfgReferenceError:
+            return self.default
+        if not deref:
+            return self
+        raise CfgReferenceError(
+            f"Unable to find reference of <{owner._class_name}.{name} = Ref('{self.ref_str}')>"
+            "\n\nReference Error took place when you try to access a Ref() but we can't find "
+            "the target in config tree. There might be 2 potential reason: \n"
+            "1. Typo in your ref string or wrong path.\n"
+            "2. The Ref() is accessed when the tree is not fully built. NOTE that "
+            "you should not access a Ref() during building (e.g. in __init__())!",
+            error.with_traceback(
+                filter_traceback_frames("configurize", error.__traceback__)
+            ),
+        ) from None
 
     def __init__(self, ref_str: str, default=CfgReferenceError):
         assert ref_str.startswith(".")
