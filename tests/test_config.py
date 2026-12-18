@@ -1,5 +1,8 @@
 """Basic tests for configurize.Config"""
 
+import sys
+from typing import Optional
+
 from configurize import Config
 from configurize.reference import Ref
 
@@ -39,7 +42,7 @@ def test_config_references():
 
     class ParentConfig(Config):
         base_value = 42
-        optional: int | None
+        optional: int | None if sys.version_info >= (3, 10) else Optional[int]
         sub = SubConfig
 
     cfg = ParentConfig()
